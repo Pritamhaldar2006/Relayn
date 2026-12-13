@@ -5,14 +5,14 @@ from datetime import datetime, timezone
 import jwt
 from fastapi import (
     FastAPI, WebSocket, WebSocketDisconnect,
-    Depends, HTTPException
+    Depends, HTTPException,Query
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
-
+from sqlalchemy import and_, or_
 from database import Base, engine, SessionLocal, get_db
-from models import User
+from models import User,Message
 from schemas import AuthRequest, AuthResponse, UserResponse
 from security import (
     hash_password,
@@ -40,7 +40,7 @@ bearer_scheme = HTTPBearer(auto_error=False)
 
 @app.get("/")
 async def home():
-    return {"message": "Luma Chat server is running"}
+    return {"message": "Relayn Chat server is running"}
 
 
 # ---------------- AUTHENTICATION ----------------
@@ -136,6 +136,60 @@ def me(user: User = Depends(get_current_user)):
     return {"username": user.username}
 
 
+@app.get("/messages/{username}")
+def get_messages(
+    username: str,
+    limit: int = Query(default=50, ge=1, le=100),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    username = username.strip().lower()
+
+    other_user = db.query(User).filter(
+        User.username == username
+    ).first()
+
+    if not other_user:
+        raise HTTPException(
+            status_code=404,
+            detail="Recipient user not found"
+        )
+
+    history = db.query(Message).filter(
+        or_(
+            and_(
+                Message.sender_id == current_user.id,
+                Message.recipient_id == other_user.id
+            ),
+            and_(
+                Message.sender_id == other_user.id,
+                Message.recipient_id == current_user.id
+            )
+        )
+    ).order_by(
+        Message.timestamp.asc(),
+        Message.id.asc()
+    ).limit(limit).all()
+
+    return [
+        {
+            "id": message.id,
+            "sender": (
+                current_user.username
+                if message.sender_id == current_user.id
+                else other_user.username
+            ),
+            "recipient": (
+                other_user.username
+                if message.recipient_id == other_user.id
+                else current_user.username
+            ),
+            "text": message.content,
+            "timestamp": message.timestamp.isoformat()
+        }
+        for message in history
+    ]
+
 # ---------------- PRIVATE MESSAGING ----------------
 
 async def deliver(username: str, payload: dict):
@@ -148,14 +202,16 @@ async def deliver(username: str, payload: dict):
             connections.get(username, set()).discard(client)
 
 
+
 @app.websocket("/ws")
 async def private_chat(websocket: WebSocket):
 
     await websocket.accept()
     username = None
+    user_id = None
 
     try:
-        # First message must contain the JWT token.
+        # 1. Authenticate the WebSocket connection
         auth_message = await asyncio.wait_for(
             websocket.receive_json(),
             timeout=10
@@ -187,6 +243,7 @@ async def private_chat(websocket: WebSocket):
             await websocket.close(code=1008)
             return
 
+        # 2. Identify authenticated user
         db = SessionLocal()
 
         try:
@@ -210,7 +267,9 @@ async def private_chat(websocket: WebSocket):
             "user": {"username": username}
         })
 
+        # 3. Receive messages
         while True:
+
             data = await websocket.receive_json()
 
             if not isinstance(data, dict):
@@ -237,13 +296,60 @@ async def private_chat(websocket: WebSocket):
             ):
                 continue
 
-            payload = {
-                "sender": username,
-                "recipient": recipient,
-                "text": message_text,
-                "timestamp": datetime.now(timezone.utc).isoformat()
-            }
+            # 4. Save message in PostgreSQL
+            db = SessionLocal()
 
+            try:
+                recipient_user = db.query(User).filter(
+                    User.username == recipient
+                ).first()
+
+                if not recipient_user:
+                    await websocket.send_json({
+                        "type": "error",
+                        "message": "Recipient does not exist"
+                    })
+                    continue
+
+                new_message = Message(
+                    sender_id=user_id,
+                    recipient_id=recipient_user.id,
+                    content=message_text,
+                    timestamp=datetime.now(timezone.utc)
+                )
+
+                db.add(new_message)
+                db.commit()
+                db.refresh(new_message)
+
+                print(
+                    f"Message saved: {username} -> {recipient}, "
+                    f"ID: {new_message.id}"
+                )
+
+                # 5. Create message payload
+                payload = {
+                    "id": new_message.id,
+                    "sender": username,
+                    "recipient": recipient,
+                    "text": new_message.content,
+                    "timestamp": new_message.timestamp.isoformat()
+                }
+
+            except Exception as error:
+                db.rollback()
+                print("Message database error:", error)
+
+                await websocket.send_json({
+                    "type": "error",
+                    "message": "Could not save message"
+                })
+                continue
+
+            finally:
+                db.close()
+
+            # 6. Deliver saved message to both users
             await deliver(recipient, payload)
             await deliver(username, payload)
 

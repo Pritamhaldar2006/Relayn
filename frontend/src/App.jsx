@@ -2,6 +2,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import "./App.css";
 
+const API_URL = "http://127.0.0.1:8000";
+const WS_URL = "ws://127.0.0.1:8000/ws";
+
 function Icon({ name, size = 18 }) {
   const paths = {
     search: <><circle cx="11" cy="11" r="7"/><path d="m16 16 4 4"/></>,
@@ -33,7 +36,7 @@ function Icon({ name, size = 18 }) {
   );
 }
 
-function Avatar({ username, small = false }) {
+function Avatar({ username = "", small = false }) {
   const initials = username
     .split(/[._-]/)
     .filter(Boolean)
@@ -49,116 +52,345 @@ function Avatar({ username, small = false }) {
   );
 }
 
+function formatTime(timestamp) {
+  if (!timestamp) return "";
+
+  const date = new Date(timestamp);
+
+  if (Number.isNaN(date.getTime())) return "";
+
+  return date.toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
 export default function App() {
+  // ---------------- AUTHENTICATION STATE ----------------
+
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [authMode, setAuthMode] = useState("login");
+
   const [token, setToken] = useState("");
   const [joined, setJoined] = useState(false);
+
   const [authError, setAuthError] = useState("");
   const [authLoading, setAuthLoading] = useState(false);
+
+  // ---------------- CHAT STATE ----------------
 
   const [activeUser, setActiveUser] = useState("");
   const [newRecipient, setNewRecipient] = useState("");
   const [search, setSearch] = useState("");
   const [message, setMessage] = useState("");
+
   const [messages, setMessages] = useState([]);
+  const [conversationUsers, setConversationUsers] = useState([]);
+
   const [status, setStatus] = useState("Disconnected");
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [chatError, setChatError] = useState("");
+
+  // ---------------- REFS ----------------
 
   const socketRef = useRef(null);
   const bottomRef = useRef(null);
 
   const me = username.trim().toLowerCase();
 
-  const conversations = useMemo(() => {
-    const users = new Set();
+  // ---------------- CONVERSATION LIST ----------------
 
+  const conversations = useMemo(() => {
+    const users = new Set(conversationUsers);
+
+    // Add contacts from existing messages.
     messages.forEach((item) => {
-      if (item.sender === me) users.add(item.recipient);
-      if (item.recipient === me) users.add(item.sender);
+      if (item.sender === me) {
+        users.add(item.recipient);
+      }
+
+      if (item.recipient === me) {
+        users.add(item.sender);
+      }
     });
 
-    if (activeUser) users.add(activeUser);
+    // Include the currently selected user.
+    if (activeUser) {
+      users.add(activeUser);
+    }
 
-    return [...users].filter((user) =>
-      user.includes(search.trim().toLowerCase())
+    return [...users]
+      .filter((user) =>
+        user.includes(search.trim().toLowerCase())
+      )
+      .sort();
+
+  }, [conversationUsers, messages, me, activeUser, search]);
+
+  // ---------------- ACTIVE CONVERSATION ----------------
+
+  const conversation = useMemo(() => {
+    return messages
+      .filter(
+        (item) =>
+          (item.sender === me && item.recipient === activeUser) ||
+          (item.sender === activeUser && item.recipient === me)
+      )
+      .sort(
+        (a, b) =>
+          new Date(a.timestamp).getTime() -
+          new Date(b.timestamp).getTime()
+      );
+
+  }, [messages, me, activeUser]);
+
+  // ---------------- MESSAGE MERGING ----------------
+
+  function mergeMessages(previousMessages, incomingMessages) {
+    const messageMap = new Map();
+
+    [...previousMessages, ...incomingMessages].forEach((item) => {
+      if (item.id !== undefined && item.id !== null) {
+        messageMap.set(item.id, item);
+      }
+    });
+
+    return [...messageMap.values()].sort(
+      (a, b) =>
+        new Date(a.timestamp).getTime() -
+        new Date(b.timestamp).getTime()
     );
-  }, [messages, me, activeUser, search]);
+  }
 
-  const conversation = messages.filter(
-    (item) =>
-      (item.sender === me && item.recipient === activeUser) ||
-      (item.sender === activeUser && item.recipient === me)
-  );
+  // ---------------- WEBSOCKET CONNECTION ----------------
 
   useEffect(() => {
     if (!joined || !token) return;
 
-    const socket = new WebSocket("ws://127.0.0.1:8000/ws");
+    const socket = new WebSocket(WS_URL);
+
     socketRef.current = socket;
 
-
     socket.onopen = () => {
-      socket.send(JSON.stringify({
-        type: "auth",
-        token,
-      }));
+      socket.send(
+        JSON.stringify({
+          type: "auth",
+          token,
+        })
+      );
     };
 
     socket.onmessage = (event) => {
       try {
         const data = JSON.parse(event.data);
 
+        // Authentication successful.
         if (data.type === "auth_success") {
           setStatus("Connected");
           return;
         }
 
+        // Backend error.
         if (data.type === "error") {
-          setStatus("Connection error");
+          console.error("WebSocket error:", data.message);
+          setChatError(data.message || "Message error");
           return;
         }
 
+        // Incoming or outgoing message.
         if (
           typeof data.sender === "string" &&
           typeof data.recipient === "string" &&
           typeof data.text === "string"
         ) {
-          setMessages((previous) => [...previous, data]);
+          setMessages((previous) =>
+            mergeMessages(previous, [data])
+          );
+
+          // Add the contact to the sidebar.
+          const contact =
+            data.sender === me
+              ? data.recipient
+              : data.sender;
+
+          setConversationUsers((previous) => {
+            return previous.includes(contact)
+              ? previous
+              : [...previous, contact];
+          });
         }
-      } catch {
-        console.error("Invalid WebSocket response");
+
+      } catch (error) {
+        console.error("Invalid WebSocket response:", error);
       }
     };
 
-    socket.onclose = () => setStatus("Disconnected");
-    socket.onerror = () => setStatus("Connection error");
+    socket.onclose = () => {
+      if (socketRef.current === socket) {
+        setStatus("Disconnected");
+        socketRef.current = null;
+      }
+    };
+
+    socket.onerror = (error) => {
+      console.error("WebSocket connection error:", error);
+      setStatus("Connection error");
+    };
 
     return () => {
       socket.close();
+
       if (socketRef.current === socket) {
         socketRef.current = null;
       }
     };
-  }, [joined, token]);
+
+  }, [joined, token, me]);
+
+  // ---------------- FETCH PREVIOUS CONTACTS ----------------
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [conversation.length]);
+    if (!joined || !token) return;
+
+    let cancelled = false;
+
+    async function loadConversations() {
+      try {
+        const response = await fetch(
+          `${API_URL}/conversations`,
+          {
+            method: "GET",
+            headers: {
+              Authorization: `Bearer ${token}`,
+            },
+          }
+        );
+
+        if (!response.ok) {
+          const errorData = await response.json();
+
+          throw new Error(
+            errorData.detail || "Could not load conversations"
+          );
+        }
+
+        const data = await response.json();
+
+        if (!Array.isArray(data)) {
+          throw new Error("Invalid conversation response");
+        }
+
+        if (!cancelled) {
+          setConversationUsers(
+            data.map((user) => user.username)
+          );
+        }
+
+      } catch (error) {
+        console.error("Conversation loading error:", error);
+      }
+    }
+
+    loadConversations();
+
+    return () => {
+      cancelled = true;
+    };
+
+  }, [joined, token]);
+
+  // ---------------- FETCH MESSAGE HISTORY ----------------
+
+  useEffect(() => {
+    if (!joined || !token || !activeUser) return;
+
+    let cancelled = false;
+
+    async function loadMessages() {
+      setHistoryLoading(true);
+      setChatError("");
+
+      try {
+        const response = await fetch(
+          `${API_URL}/messages/${encodeURIComponent(activeUser)}`,
+          {
+            method: "GET",
+            headers: {
+              Authorization: `Bearer ${token}`,
+            },
+          }
+        );
+
+        if (!response.ok) {
+          const errorData = await response.json();
+
+          throw new Error(
+            errorData.detail ||
+            `Failed to load messages: ${response.status}`
+          );
+        }
+
+        const history = await response.json();
+
+        if (!Array.isArray(history)) {
+          throw new Error("Invalid message history response");
+        }
+
+        if (!cancelled) {
+          setMessages((previous) =>
+            mergeMessages(previous, history)
+          );
+        }
+
+      } catch (error) {
+        if (!cancelled) {
+          console.error("Message history error:", error);
+          setChatError(error.message);
+        }
+
+      } finally {
+        if (!cancelled) {
+          setHistoryLoading(false);
+        }
+      }
+    }
+
+    loadMessages();
+
+    return () => {
+      cancelled = true;
+    };
+
+  }, [joined, token, activeUser]);
+
+  // ---------------- AUTO SCROLL ----------------
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({
+      behavior: "smooth",
+    });
+  }, [conversation.length, activeUser]);
+
+  // ---------------- LOGIN / REGISTER ----------------
 
   async function submitAuth(event) {
     event.preventDefault();
+
     setAuthError("");
     setAuthLoading(true);
 
     try {
-      const endpoint = authMode === "register" ? "register" : "login";
+      const endpoint =
+        authMode === "register" ? "register" : "login";
 
       const response = await fetch(
-        `http://127.0.0.1:8000/auth/${endpoint}`,
+        `${API_URL}/auth/${endpoint}`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+          },
           body: JSON.stringify({
             username: username.trim().toLowerCase(),
             password,
@@ -169,20 +401,31 @@ export default function App() {
       const data = await response.json();
 
       if (!response.ok) {
-        throw new Error(data.detail || "Authentication failed");
+        throw new Error(
+          data.detail || "Authentication failed"
+        );
       }
 
       setUsername(data.user.username);
-setToken(data.access_token);
-setPassword("");
-setStatus("Connecting");
-setJoined(true);
+      setToken(data.access_token);
+
+      setPassword("");
+      setMessages([]);
+      setConversationUsers([]);
+      setActiveUser("");
+
+      setStatus("Connecting");
+      setJoined(true);
+
     } catch (error) {
       setAuthError(error.message);
+
     } finally {
       setAuthLoading(false);
     }
   }
+
+  // ---------------- START NEW CONVERSATION ----------------
 
   function startConversation(event) {
     event.preventDefault();
@@ -193,7 +436,10 @@ setJoined(true);
 
     setActiveUser(recipient);
     setNewRecipient("");
+    setChatError("");
   }
+
+  // ---------------- SEND MESSAGE ----------------
 
   function sendMessage(event) {
     event.preventDefault();
@@ -208,15 +454,22 @@ setJoined(true);
       !socket ||
       socket.readyState !== WebSocket.OPEN ||
       status !== "Connected"
-    ) return;
+    ) {
+      return;
+    }
 
-    socket.send(JSON.stringify({
-      recipient: activeUser,
-      text,
-    }));
+    socket.send(
+      JSON.stringify({
+        recipient: activeUser,
+        text,
+      })
+    );
 
     setMessage("");
+    setChatError("");
   }
+
+  // ---------------- LOGOUT ----------------
 
   function logout() {
     socketRef.current?.close();
@@ -226,16 +479,25 @@ setJoined(true);
     setToken("");
     setUsername("");
     setPassword("");
+
     setMessages([]);
+    setConversationUsers([]);
+
     setActiveUser("");
+    setMessage("");
+
     setStatus("Disconnected");
     setAuthError("");
+    setChatError("");
   }
+
+  // ---------------- AUTHENTICATION SCREEN ----------------
 
   if (!joined) {
     return (
       <main className="auth-page">
         <form className="auth-card" onSubmit={submitAuth}>
+
           <div className="app-brand">
             <div className="brand-icon">L</div>
             <span>Relayn</span>
@@ -243,8 +505,11 @@ setJoined(true);
 
           <div className="auth-heading">
             <h1>
-              {authMode === "login" ? "Welcome back" : "Create your account"}
+              {authMode === "login"
+                ? "Welcome back"
+                : "Create your account"}
             </h1>
+
             <p>
               {authMode === "login"
                 ? "Sign in to continue to your messages."
@@ -252,7 +517,10 @@ setJoined(true);
             </p>
           </div>
 
-          <label htmlFor="username">Username</label>
+          <label htmlFor="username">
+            Username
+          </label>
+
           <input
             id="username"
             value={username}
@@ -264,7 +532,10 @@ setJoined(true);
             required
           />
 
-          <label htmlFor="password">Password</label>
+          <label htmlFor="password">
+            Password
+          </label>
+
           <input
             id="password"
             type="password"
@@ -274,14 +545,23 @@ setJoined(true);
             minLength={8}
             maxLength={128}
             autoComplete={
-              authMode === "login" ? "current-password" : "new-password"
+              authMode === "login"
+                ? "current-password"
+                : "new-password"
             }
             required
           />
 
-          {authError && <p className="auth-error">{authError}</p>}
+          {authError && (
+            <p className="auth-error">
+              {authError}
+            </p>
+          )}
 
-          <button className="primary-button" disabled={authLoading}>
+          <button
+            className="primary-button"
+            disabled={authLoading}
+          >
             {authLoading
               ? "Please wait..."
               : authMode === "login"
@@ -293,32 +573,54 @@ setJoined(true);
             {authMode === "login"
               ? "Don't have an account?"
               : "Already have an account?"}
+
             <button
               type="button"
               onClick={() => {
-                setAuthMode(authMode === "login" ? "register" : "login");
+                setAuthMode(
+                  authMode === "login"
+                    ? "register"
+                    : "login"
+                );
+
                 setAuthError("");
               }}
             >
-              {authMode === "login" ? "Sign up" : "Sign in"}
+              {authMode === "login"
+                ? "Sign up"
+                : "Sign in"}
             </button>
           </p>
+
         </form>
       </main>
     );
   }
 
+  // ---------------- MAIN CHAT APPLICATION ----------------
+
   return (
     <main className="app">
+
+      {/* SIDEBAR */}
+
       <aside className="sidebar">
+
         <header className="sidebar-header">
+
           <div className="app-brand">
             <div className="brand-icon">L</div>
             <span>Relayn</span>
           </div>
-          <button className="icon-button" onClick={logout} title="Log out">
+
+          <button
+            className="icon-button"
+            onClick={logout}
+            title="Log out"
+          >
             <Icon name="logout" />
           </button>
+
         </header>
 
         <div className="sidebar-title">
@@ -328,6 +630,7 @@ setJoined(true);
 
         <div className="search-field">
           <Icon name="search" size={17} />
+
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
@@ -335,27 +638,47 @@ setJoined(true);
           />
         </div>
 
-        <form className="new-chat" onSubmit={startConversation}>
+        <form
+          className="new-chat"
+          onSubmit={startConversation}
+        >
           <input
             value={newRecipient}
             onChange={(e) => setNewRecipient(e.target.value)}
             placeholder="Username to message"
             maxLength={30}
           />
-          <button type="submit" title="Start conversation">
+
+          <button
+            type="submit"
+            title="Start conversation"
+          >
             <Icon name="plus" />
           </button>
         </form>
 
-        <div className="list-label">ALL MESSAGES</div>
+        <div className="list-label">
+          ALL MESSAGES
+        </div>
 
         <div className="conversation-list">
+
           {conversations.map((contact) => {
-            const latest = [...messages].reverse().find(
+
+            const contactMessages = messages.filter(
               (item) =>
                 (item.sender === me && item.recipient === contact) ||
                 (item.sender === contact && item.recipient === me)
             );
+
+            const latest = contactMessages.length
+              ? contactMessages.reduce((latestMessage, item) =>
+                  new Date(item.timestamp) >
+                  new Date(latestMessage.timestamp)
+                    ? item
+                    : latestMessage
+                )
+              : null;
 
             return (
               <button
@@ -363,21 +686,28 @@ setJoined(true);
                 className={`conversation-item ${
                   activeUser === contact ? "active" : ""
                 }`}
-                onClick={() => setActiveUser(contact)}
+                onClick={() => {
+                  setActiveUser(contact);
+                  setChatError("");
+                }}
               >
+
                 <Avatar username={contact} />
+
                 <div className="conversation-info">
                   <strong>{contact}</strong>
-                  <p>{latest?.text || "Start a conversation"}</p>
+
+                  <p>
+                    {latest?.text || "Start a conversation"}
+                  </p>
                 </div>
+
                 {latest && (
                   <span className="conversation-time">
-                    {new Date(latest.timestamp).toLocaleTimeString([], {
-                      hour: "2-digit",
-                      minute: "2-digit",
-                    })}
+                    {formatTime(latest.timestamp)}
                   </span>
                 )}
+
               </button>
             );
           })}
@@ -385,130 +715,216 @@ setJoined(true);
           {conversations.length === 0 && (
             <div className="sidebar-empty">
               <Icon name="message" size={22} />
+
               <p>No conversations yet</p>
-              <span>Enter a username above to start chatting.</span>
+
+              <span>
+                Enter a username above to start chatting.
+              </span>
             </div>
           )}
+
         </div>
 
+        {/* ACCOUNT FOOTER */}
+
         <footer className="sidebar-footer">
+
           <Avatar username={me} small />
+
           <div>
             <strong>{me}</strong>
             <span>My account</span>
           </div>
-          <span className={`connection-dot ${
-            status === "Connected" ? "online" : ""
-          }`} title={status} />
+
+          <span
+            className={`connection-dot ${
+              status === "Connected" ? "online" : ""
+            }`}
+            title={status}
+          />
+
         </footer>
+
       </aside>
 
+      {/* CHAT AREA */}
+
       <section className="chat-area">
+
         {!activeUser ? (
+
           <div className="welcome-state">
+
             <div className="welcome-icon">
               <Icon name="message" size={27} />
             </div>
+
             <h2>Your messages</h2>
+
             <p>
-              Select a conversation or enter a username to start a new one.
+              Select a conversation or enter a username
+              to start a new one.
             </p>
+
             <button
               className="primary-button"
               onClick={() =>
-                document.querySelector(".new-chat input")?.focus()
+                document
+                  .querySelector(".new-chat input")
+                  ?.focus()
               }
             >
               Start a conversation
             </button>
+
           </div>
+
         ) : (
+
           <>
+
+            {/* CHAT HEADER */}
+
             <header className="chat-header">
+
               <div className="chat-contact">
+
                 <Avatar username={activeUser} />
+
                 <div>
                   <h2>{activeUser}</h2>
+
                   <span>
                     {status === "Connected"
                       ? "Connected to chat server"
                       : status}
                   </span>
                 </div>
+
               </div>
 
               <button
                 className="icon-button"
-                title="Clear local conversation view"
-                onClick={() => setMessages((prev) =>
-                  prev.filter(
-                    (m) =>
-                      !(
-                        (m.sender === me && m.recipient === activeUser) ||
-                        (m.sender === activeUser && m.recipient === me)
-                      )
-                  )
-                )}
+                title="More options"
+                onClick={() => {
+                  console.log("More chat options coming soon");
+                }}
               >
                 <Icon name="more" />
               </button>
+
             </header>
 
+            {/* MESSAGES */}
+
             <div className="messages-area">
+
               <div className="conversation-start">
+
                 <Avatar username={activeUser} />
+
                 <h3>{activeUser}</h3>
+
                 <p>
-                  This is the beginning of your conversation with {activeUser}.
+                  This is the beginning of your conversation
+                  with {activeUser}.
                 </p>
+
               </div>
 
-              {conversation.map((item, index) => {
+              {historyLoading && (
+                <div className="history-loading">
+                  Loading previous messages...
+                </div>
+              )}
+
+              {chatError && (
+                <div className="auth-error">
+                  {chatError}
+                </div>
+              )}
+
+              {!historyLoading &&
+                conversation.length === 0 &&
+                !chatError && (
+                  <div className="empty-conversation">
+                    No messages yet. Say hello!
+                  </div>
+                )}
+
+              {conversation.map((item) => {
+
                 const mine = item.sender === me;
 
                 return (
                   <div
-                    className={`message-row ${mine ? "mine" : "theirs"}`}
-                    key={`${item.timestamp}-${index}`}
+                    className={`message-row ${
+                      mine ? "mine" : "theirs"
+                    }`}
+                    key={item.id}
                   >
+
                     <div className="message-content">
-                      <div className="message-bubble">{item.text}</div>
-                      <div className="message-time">
-                        {new Date(item.timestamp).toLocaleTimeString([], {
-                          hour: "2-digit",
-                          minute: "2-digit",
-                        })}
-                        {mine && <Icon name="check" size={13} />}
+
+                      <div className="message-bubble">
+                        {item.text}
                       </div>
+
+                      <div className="message-time">
+                        {formatTime(item.timestamp)}
+
+                        {mine && (
+                          <Icon name="check" size={13} />
+                        )}
+                      </div>
+
                     </div>
+
                   </div>
                 );
               })}
 
               <div ref={bottomRef} />
+
             </div>
 
-            <form className="message-composer" onSubmit={sendMessage}>
+            {/* MESSAGE COMPOSER */}
+
+            <form
+              className="message-composer"
+              onSubmit={sendMessage}
+            >
+
               <input
                 value={message}
                 onChange={(e) => setMessage(e.target.value)}
                 placeholder={`Message ${activeUser}...`}
                 maxLength={2000}
               />
+
               <button
                 type="submit"
-                disabled={!message.trim() || status !== "Connected"}
+                disabled={
+                  !message.trim() ||
+                  status !== "Connected"
+                }
                 aria-label="Send message"
               >
                 <Icon name="send" size={18} />
               </button>
+
             </form>
+
             <div className="composer-caption">
               Messages are sent in real time.
             </div>
+
           </>
         )}
+
       </section>
+
     </main>
   );
 }

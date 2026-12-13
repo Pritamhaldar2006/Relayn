@@ -5,11 +5,19 @@ from pathlib import Path
 from dotenv import load_dotenv
 from sqlalchemy import create_engine
 from sqlalchemy.orm import declarative_base, sessionmaker
+from sqlalchemy.engine import URL
+
 
 load_dotenv(Path(__file__).with_name(".env"))
 
-DATABASE_URL = os.getenv("DATABASE_URL")
-
+DATABASE_URL = URL.create(
+    drivername="postgresql+psycopg",
+    username="postgres",
+    password="NewStrongPassword123",
+    host="localhost",
+    port=5432,
+    database="Relaynchat"
+)
 if not DATABASE_URL:
     raise RuntimeError("DATABASE_URL is missing from .env")
 
