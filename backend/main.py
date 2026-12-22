@@ -155,7 +155,9 @@ def get_messages(
             detail="Recipient user not found"
         )
 
-    history = db.query(Message).filter(
+    history = (
+    db.query(Message)
+    .filter(
         or_(
             and_(
                 Message.sender_id == current_user.id,
@@ -166,10 +168,13 @@ def get_messages(
                 Message.recipient_id == current_user.id
             )
         )
-    ).order_by(
-        Message.timestamp.asc(),
-        Message.id.asc()
-    ).limit(limit).all()
+    )
+    .order_by(Message.timestamp.desc(), Message.id.desc())
+    .limit(50)
+    .all()
+)
+
+    history.reverse()
 
     return [
         {
@@ -189,6 +194,136 @@ def get_messages(
         }
         for message in history
     ]
+
+
+
+# ---------------- CONVERSATION LIST ----------------
+
+
+@app.get("/conversations")
+def get_conversations(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    # Fetch all messages involving the logged-in user.
+    all_messages = (
+        db.query(Message)
+        .filter(
+            or_(
+                Message.sender_id == current_user.id,
+                Message.recipient_id == current_user.id
+            )
+        )
+        .order_by(
+            Message.timestamp.desc(),
+            Message.id.desc()
+        )
+        .all()
+    )
+
+    latest_messages = {}
+    unread_counts = {}
+
+    for message in all_messages:
+
+        # Identify the other participant.
+        if message.sender_id == current_user.id:
+            contact_id = message.recipient_id
+        else:
+            contact_id = message.sender_id
+
+        # Store the latest message for each contact.
+        if contact_id not in latest_messages:
+            latest_messages[contact_id] = message
+
+        # Count incoming unread messages.
+        if (
+            message.recipient_id == current_user.id
+            and message.read_at is None
+        ):
+            unread_counts[contact_id] = (
+                unread_counts.get(contact_id, 0) + 1
+            )
+
+    # Fetch contact usernames.
+    contact_ids = list(latest_messages.keys())
+
+    if not contact_ids:
+        return []
+
+    users = (
+        db.query(User)
+        .filter(User.id.in_(contact_ids))
+        .all()
+    )
+
+    user_map = {
+        user.id: user.username
+        for user in users
+    }
+
+    # Build conversation response.
+    conversations = []
+
+    for contact_id, message in latest_messages.items():
+
+        if contact_id not in user_map:
+            continue
+
+        conversations.append({
+            "username": user_map[contact_id],
+            "last_message": message.content,
+            "timestamp": message.timestamp.isoformat(),
+            "unread_count": unread_counts.get(contact_id, 0)
+        })
+
+    return conversations
+
+
+@app.patch("/conversations/{username}/read")
+def mark_conversation_read(
+    username: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    username = username.strip().lower()
+
+    # Find the other user.
+    other_user = (
+        db.query(User)
+        .filter(User.username == username)
+        .first()
+    )
+
+    if not other_user:
+        raise HTTPException(
+            status_code=404,
+            detail="User not found"
+        )
+
+    # Mark all unread incoming messages as read.
+    updated_count = (
+        db.query(Message)
+        .filter(
+            Message.sender_id == other_user.id,
+            Message.recipient_id == current_user.id,
+            Message.read_at.is_(None)
+        )
+        .update(
+            {
+                Message.read_at: datetime.now(timezone.utc)
+            },
+            synchronize_session=False
+        )
+    )
+
+    db.commit()
+
+    return {
+        "message": "Conversation marked as read",
+        "username": other_user.username,
+        "marked_read": updated_count
+    }
 
 # ---------------- PRIVATE MESSAGING ----------------
 

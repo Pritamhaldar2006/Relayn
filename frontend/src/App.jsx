@@ -87,6 +87,7 @@ export default function App() {
 
   const [messages, setMessages] = useState([]);
   const [conversationUsers, setConversationUsers] = useState([]);
+  const [unreadCounts, setUnreadCounts] = useState({});
 
   const [status, setStatus] = useState("Disconnected");
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -96,37 +97,74 @@ export default function App() {
 
   const socketRef = useRef(null);
   const bottomRef = useRef(null);
+  const activeUserRef = useRef(activeUser);
+
+useEffect(() => {
+  activeUserRef.current = activeUser;
+}, [activeUser]);
 
   const me = username.trim().toLowerCase();
 
   // ---------------- CONVERSATION LIST ----------------
 
-  const conversations = useMemo(() => {
-    const users = new Set(conversationUsers);
+  
+const conversations = useMemo(() => {
+  const conversationMap = new Map();
 
-    // Add contacts from existing messages.
-    messages.forEach((item) => {
-      if (item.sender === me) {
-        users.add(item.recipient);
-      }
+  // Add conversations received from the backend.
+  conversationUsers.forEach((item) => {
+    conversationMap.set(item.username, item);
+  });
 
-      if (item.recipient === me) {
-        users.add(item.sender);
-      }
+  // Add or update conversations using current messages.
+  messages.forEach((item) => {
+    const contact =
+      item.sender === me ? item.recipient : item.sender;
+
+    const existing = conversationMap.get(contact);
+
+    if (
+      !existing ||
+      !existing.timestamp ||
+      new Date(item.timestamp) > new Date(existing.timestamp)
+    ) {
+      conversationMap.set(contact, {
+        username: contact,
+        last_message: item.text,
+        timestamp: item.timestamp,
+      });
+    }
+  });
+
+  // Include the selected conversation if it is new.
+  if (activeUser && !conversationMap.has(activeUser)) {
+    conversationMap.set(activeUser, {
+      username: activeUser,
+      last_message: "",
+      timestamp: null,
+    });
+  }
+
+  return [...conversationMap.values()]
+    .filter((item) =>
+  (item.username || "")
+    .toLowerCase()
+    .includes(search.trim().toLowerCase())
+)
+    .sort((a, b) => {
+      const timeA = a.timestamp
+        ? new Date(a.timestamp).getTime()
+        : 0;
+
+      const timeB = b.timestamp
+        ? new Date(b.timestamp).getTime()
+        : 0;
+
+      return timeB - timeA;
     });
 
-    // Include the currently selected user.
-    if (activeUser) {
-      users.add(activeUser);
-    }
+}, [conversationUsers, messages, me, activeUser, search]);
 
-    return [...users]
-      .filter((user) =>
-        user.includes(search.trim().toLowerCase())
-      )
-      .sort();
-
-  }, [conversationUsers, messages, me, activeUser, search]);
 
   // ---------------- ACTIVE CONVERSATION ----------------
 
@@ -215,10 +253,31 @@ export default function App() {
               : data.sender;
 
           setConversationUsers((previous) => {
-            return previous.includes(contact)
-              ? previous
-              : [...previous, contact];
+            const updated = {
+              username: contact,
+              last_message: data.text,
+              timestamp: data.timestamp,
+            };
+
+            return [
+              updated,
+              ...previous.filter(
+                (item) => item.username !== contact
+              ),
+            ];
           });
+
+          // Count only incoming messages from a conversation
+          // that is not currently open.
+          if (
+            data.sender !== me &&
+            activeUserRef.current !== contact
+          ) {
+            setUnreadCounts((previous) => ({
+              ...previous,
+              [contact]: (previous[contact] || 0) + 1,
+            }));
+          }
         }
 
       } catch (error) {
@@ -282,9 +341,7 @@ export default function App() {
         }
 
         if (!cancelled) {
-          setConversationUsers(
-            data.map((user) => user.username)
-          );
+          setConversationUsers(data);
         }
 
       } catch (error) {
@@ -412,7 +469,9 @@ export default function App() {
       setPassword("");
       setMessages([]);
       setConversationUsers([]);
+      setUnreadCounts({});
       setActiveUser("");
+      activeUserRef.current = "";
 
       setStatus("Connecting");
       setJoined(true);
@@ -434,7 +493,14 @@ export default function App() {
 
     if (!recipient || recipient === me) return;
 
+    activeUserRef.current = recipient;
     setActiveUser(recipient);
+
+    setUnreadCounts((previous) => ({
+      ...previous,
+      [recipient]: 0,
+    }));
+
     setNewRecipient("");
     setChatError("");
   }
@@ -482,7 +548,9 @@ export default function App() {
 
     setMessages([]);
     setConversationUsers([]);
+    setUnreadCounts({});
 
+    activeUserRef.current = "";
     setActiveUser("");
     setMessage("");
 
@@ -663,54 +731,59 @@ export default function App() {
 
         <div className="conversation-list">
 
-          {conversations.map((contact) => {
+          
+{conversations.map((item) => {
+  const contact = item.username;
 
-            const contactMessages = messages.filter(
-              (item) =>
-                (item.sender === me && item.recipient === contact) ||
-                (item.sender === contact && item.recipient === me)
-            );
+  return (
+    <button
+      key={contact}
+      className={`conversation-item ${
+        activeUser === contact ? "active" : ""
+      }`}
+      onClick={() => {
+        activeUserRef.current = contact;
+        setActiveUser(contact);
+        setChatError("");
 
-            const latest = contactMessages.length
-              ? contactMessages.reduce((latestMessage, item) =>
-                  new Date(item.timestamp) >
-                  new Date(latestMessage.timestamp)
-                    ? item
-                    : latestMessage
-                )
-              : null;
+        setUnreadCounts((previous) => ({
+          ...previous,
+          [contact]: 0,
+        }));
+      }}
+    >
+      <Avatar username={contact} />
 
-            return (
-              <button
-                key={contact}
-                className={`conversation-item ${
-                  activeUser === contact ? "active" : ""
-                }`}
-                onClick={() => {
-                  setActiveUser(contact);
-                  setChatError("");
-                }}
-              >
+      <div className="conversation-info">
+        <strong>{contact}</strong>
 
-                <Avatar username={contact} />
+        <p>
+          {item.last_message || "Start a conversation"}
+        </p>
+      </div>
 
-                <div className="conversation-info">
-                  <strong>{contact}</strong>
+      <div className="conversation-meta">
+        {item.timestamp && (
+          <span className="conversation-time">
+            {formatTime(item.timestamp)}
+          </span>
+        )}
 
-                  <p>
-                    {latest?.text || "Start a conversation"}
-                  </p>
-                </div>
+        {unreadCounts[contact] > 0 && (
+          <span
+            className="unread-badge"
+            aria-label={`${unreadCounts[contact]} unread messages`}
+          >
+            {unreadCounts[contact] > 99
+              ? "99+"
+              : unreadCounts[contact]}
+          </span>
+        )}
+      </div>
+    </button>
+  );
+})}
 
-                {latest && (
-                  <span className="conversation-time">
-                    {formatTime(latest.timestamp)}
-                  </span>
-                )}
-
-              </button>
-            );
-          })}
 
           {conversations.length === 0 && (
             <div className="sidebar-empty">

@@ -1,5 +1,5 @@
 
-from sqlalchemy import Column, Integer, String,ForeignKey,DateTime
+from sqlalchemy import Column, Integer, String, ForeignKey, DateTime, Index
 from database import Base
 
 
@@ -22,3 +22,10 @@ class Message(Base):
     content = Column(String(2000), nullable=False)
 
     timestamp = Column(DateTime(timezone=True), nullable=False)
+
+    # NULL means unread; a timestamp means read
+    read_at = Column(DateTime(timezone=True), nullable=True, default=None)
+
+    __table_args__ = (
+        Index("ix_messages_conversation", "sender_id", "recipient_id", "timestamp"),
+    )
